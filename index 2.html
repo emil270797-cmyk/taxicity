@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Такси Сити</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0b101b;
+      color: #f3f6fb;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      overflow: hidden;
+    }
+    #game-root {
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+  <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+</head>
+<body>
+  <div id="game-root"></div>
+
+  <script>
+    (() => {
+      const DEFAULT_SAVE = Object.freeze({
+        money: 0,
+        car: 'base',
+        city: 'center',
+        shift: 1,
+        updatedAt: 0,
+      });
+
+      const STORAGE_KEY = 'taxicity_save_v1';
+      const VK_STORAGE_KEY = 'taxicity_save_v1';
+      const BRIDGE_TIMEOUT_MS = 1800;
+      const HARD_FAILSAFE_MS = 3500;
+
+      let overlayEl = null;
+      let statusEl = null;
+      let retryBtn = null;
+      let skipBtn = null;
+      let settled = false;
+      let failsafeTimer = null;
+
+      function safeJsonParse(raw) {
+        if (typeof raw !== 'string' || !raw.trim()) return null;
+        try {
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function normalizeSave(raw) {
+        const obj = raw && typeof raw === 'object' ? raw : {};
+        return {
+          money: Number.isFinite(Number(obj.money)) ? Number(obj.money) : DEFAULT_SAVE.money,
+          car: typeof obj.car === 'string' && obj.car ? obj.car : DEFAULT_SAVE.car,
+          city: typeof obj.city === 'string' && obj.city ? obj.city : DEFAULT_SAVE.city,
+          shift: Number.isFinite(Number(obj.shift)) ? Number(obj.shift) : DEFAULT_SAVE.shift,
+          updatedAt: Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0,
+        };
+      }
+
+      function readLocalSave() {
+        try {
+          return safeJsonParse(window.localStorage.getItem(STORAGE_KEY));
+        } catch {
+          return null;
+        }
+      }
+
+      function writeLocalSave(save) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizeSave(save)));
+        } catch {}
+      }
+
+      function withTimeout(promise, ms) {
+        return new Promise((resolve) => {
+          let done = false;
+          const timer = setTimeout(() => {
+            if (!done) {
+              done = true;
+              resolve({ timedOut: true, value: null });
+            }
+          }, ms);
+
+          Promise.resolve(promise)
+            .then((value) => {
+              if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false, value });
+              }
+            })
+            .catch(() => {
+              if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false, value: null });
+              }
+            });
+        });
+      }
+
+      function ensureOverlay() {
+        if (overlayEl) return;
+
+        overlayEl = document.createElement('div');
+        overlayEl.id = 'taxicity-save-overlay';
+        overlayEl.style.cssText = [
+          'position:fixed',
+          'inset:0',
+          'z-index:999999',
+          'display:flex',
+          'flex-direction:column',
+          'align-items:center',
+          'justify-content:center',
+          'gap:14px',
+          'padding:24px',
+          'background:#0b101b',
+          'color:#f3f6fb',
+          'text-align:center',
+        ].join(';');
+
+        statusEl = document.createElement('div');
+        statusEl.textContent = 'Загрузка сохранения...';
+        statusEl.style.cssText = 'font-size:18px;font-weight:600;letter-spacing:0.2px;';
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:6px;';
+
+        retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.textContent = 'Повторить';
+        retryBtn.style.cssText = [
+          'display:none',
+          'padding:10px 16px',
+          'border-radius:10px',
+          'border:1px solid rgba(255,255,255,0.2)',
+          'background:#1d283d',
+          'color:#fff',
+          'font-size:14px',
+          'cursor:pointer',
+        ].join(';');
+
+        skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.textContent = 'Начать без сохранения';
+        skipBtn.style.cssText = [
+          'padding:10px 16px',
+          'border-radius:10px',
+          'border:0',
+          'background:#f5b700',
+          'color:#0b101b',
+          'font-size:14px',
+          'font-weight:700',
+          'cursor:pointer',
+        ].join(';');
+
+        actions.append(retryBtn, skipBtn);
+        overlayEl.append(statusEl, actions);
+        document.body.appendChild(overlayEl);
+      }
+
+      function hideOverlay() {
+        if (failsafeTimer) {
+          clearTimeout(failsafeTimer);
+          failsafeTimer = null;
+        }
+        if (overlayEl && overlayEl.parentNode) {
+          overlayEl.parentNode.removeChild(overlayEl);
+        }
+        overlayEl = null;
+      }
+
+      async function initVkBridgeSafe() {
+        const bridge = window.vkBridge;
+        if (!bridge || typeof bridge.send !== 'function') return null;
+
+        try {
+          if (typeof bridge.supports === 'function' && !bridge.supports('VKWebAppStorageGet')) {
+            return null;
+          }
+          await withTimeout(bridge.send('VKWebAppInit'), 1000);
+          return bridge;
+        } catch {
+          return null;
+        }
+      }
+
+      async function readVkSave(bridge) {
+        if (!bridge) return null;
+        const res = await withTimeout(
+          bridge.send('VKWebAppStorageGet', { keys: [VK_STORAGE_KEY] }),
+          BRIDGE_TIMEOUT_MS
+        );
+        if (res.timedOut || !res.value) return null;
+
+        const entry = Array.isArray(res.value.keys) ? res.value.keys[0] : null;
+        if (!entry || typeof entry.value !== 'string') return null;
+        return safeJsonParse(entry.value);
+      }
+
+      async function saveGame(data) {
+        const normalized = normalizeSave({ ...data, updatedAt: Date.now() });
+        writeLocalSave(normalized);
+
+        const bridge = window.vkBridge;
+        if (bridge && typeof bridge.send === 'function') {
+          await withTimeout(
+            bridge.send('VKWebAppStorageSet', {
+              key: VK_STORAGE_KEY,
+              value: JSON.stringify(normalized),
+            }),
+            BRIDGE_TIMEOUT_MS
+          );
+        }
+        return normalized;
+      }
+
+      async function loadSave({ forceDefault = false } = {}) {
+        if (forceDefault) {
+          return normalizeSave(DEFAULT_SAVE);
+        }
+
+        const localSave = readLocalSave();
+        const bridge = await initVkBridgeSafe();
+        const vkSave = await readVkSave(bridge);
+
+        let chosen = DEFAULT_SAVE;
+        if (vkSave && localSave) {
+          chosen = Number(vkSave.updatedAt || 0) >= Number(localSave.updatedAt || 0) ? vkSave : localSave;
+        } else if (vkSave) {
+          chosen = vkSave;
+        } else if (localSave) {
+          chosen = localSave;
+        }
+
+        const normalized = normalizeSave(chosen);
+        writeLocalSave(normalized);
+        return normalized;
+      }
+
+      async function bootTaxiCity(startGameFn) {
+        ensureOverlay();
+        settled = false;
+
+        const finishWith = async (saveData, reason) => {
+          if (settled) return;
+          settled = true;
+          hideOverlay();
+
+          const finalSave = normalizeSave(saveData);
+          window.__TAXICITY_SAVE__ = finalSave;
+          window.__TAXICITY_BOOT_REASON__ = reason;
+
+          if (typeof startGameFn === 'function') {
+            try {
+              await startGameFn(finalSave);
+            } catch (err) {
+              console.error('[TaxiCity] Ошибка запуска игры:', err);
+            }
+          }
+        };
+
+        failsafeTimer = setTimeout(() => {
+          const fallback = readLocalSave() || DEFAULT_SAVE;
+          finishWith(fallback, 'failsafe_timeout');
+        }, HARD_FAILSAFE_MS);
+
+        skipBtn.onclick = () => {
+          finishWith(DEFAULT_SAVE, 'user_skipped');
+        };
+
+        const runAttempt = async () => {
+          statusEl.textContent = 'Загрузка сохранения...';
+          retryBtn.style.display = 'none';
+
+          try {
+            const save = await loadSave();
+            await finishWith(save, 'loaded');
+          } catch {
+            if (settled) return;
+            statusEl.textContent = 'Не удалось прочитать сохранение';
+            retryBtn.style.display = 'inline-block';
+            retryBtn.onclick = runAttempt;
+          }
+        };
+
+        window.addEventListener('error', () => {
+          if (!settled) finishWith(readLocalSave() || DEFAULT_SAVE, 'window_error');
+        });
+
+        window.addEventListener('unhandledrejection', () => {
+          if (!settled) finishWith(readLocalSave() || DEFAULT_SAVE, 'unhandled_rejection');
+        });
+
+        await runAttempt();
+      }
+
+      window.TaxiCitySave = {
+        DEFAULT_SAVE,
+        load: loadSave,
+        save: saveGame,
+        boot: bootTaxiCity,
+      };
+
+      window.addEventListener('DOMContentLoaded', () => {
+        window.TaxiCitySave.boot(async (save) => {
+          // Подключи сюда запуск своей сцены / игры вместо заглушки
+          const root = document.getElementById('game-root');
+          if (root) {
+            root.innerHTML = `<div style="padding:20px">Такси Сити запущено. Баланс: ${save.money}, город: ${save.city}</div>`;
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
